@@ -1,0 +1,603 @@
+"use client";
+
+import { useEffect, useState, useRef } from 'react';
+import { useParams, useRouter } from 'next/navigation';
+import { auth, db } from '@/lib/firebase';
+import { joinRoom } from '@/lib/game';
+import { collection, doc, onSnapshot, query, updateDoc, writeBatch, serverTimestamp, getDocs } from 'firebase/firestore';
+import { Loader2, Users, Crown, Check, LogOut, Info, Shield, EyeOff, Moon, Sun, Skull, Send } from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
+import Image from 'next/image';
+
+// Types
+import { RoomStatus } from '@/lib/game';
+
+interface PlayerPublic {
+  userId: string;
+  name: string;
+  isAlive: boolean;
+  vote: string | null;
+  isReady: boolean;
+  avatar?: string;
+}
+
+interface RoomData {
+  name: string;
+  maxPlayers: number;
+  adminId: string;
+  status: RoomStatus;
+  dayCount: number;
+  winner: string | null;
+  story: string[];
+}
+
+export default function RoomPage() {
+  const { roomId } = useParams() as { roomId: string };
+  const [room, setRoom] = useState<RoomData | null>(null);
+  const [players, setPlayers] = useState<PlayerPublic[]>([]);
+  const [myRole, setMyRole] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const router = useRouter();
+
+  const user = auth.currentUser;
+
+  useEffect(() => {
+    if (!user) {
+      router.push('/');
+      return;
+    }
+
+    joinRoom(roomId, user.displayName || 'Player').catch(e => console.error(e));
+
+    const unsubRoom = onSnapshot(doc(db, 'rooms', roomId), (docSnap) => {
+      if (docSnap.exists()) {
+        setRoom(docSnap.data() as RoomData);
+      } else {
+        setError("Room not found or you don't have access.");
+      }
+      setLoading(false);
+    }, (err) => {
+      console.error(err);
+      setError("Waiting for access...");
+      setLoading(false);
+    });
+
+    const unsubPlayers = onSnapshot(query(collection(db, 'rooms', roomId, 'players')), (snap) => {
+      const p = snap.docs.map(d => d.data() as PlayerPublic);
+      setPlayers(p);
+    });
+
+    const unsubRole = onSnapshot(doc(db, 'rooms', roomId, 'roles', user.uid), (docSnap) => {
+      if (docSnap.exists()) {
+        setMyRole(docSnap.data());
+      } else {
+        setMyRole(null);
+      }
+    });
+
+    return () => {
+      unsubRoom();
+      unsubPlayers();
+      unsubRole();
+    };
+  }, [roomId, user, router]);
+
+  const toggleReady = async () => {
+    if (!user) return;
+    const p = players.find(p => p.userId === user.uid);
+    if (p) {
+      await updateDoc(doc(db, 'rooms', roomId, 'players', user.uid), {
+        isReady: !p.isReady
+      });
+    }
+  };
+
+  const handleStartGame = async () => {
+    if (!room || !user || room.adminId !== user.uid) return;
+    
+    const playerIds = players.map(p => p.userId);
+    
+    let coordinatorId = user.uid;
+    // fallback if admin somehow not in players list
+    if (!playerIds.includes(coordinatorId)) {
+        coordinatorId = playerIds[0];
+    }
+    const otherPlayers = playerIds.filter(id => id !== coordinatorId);
+
+    let roles = ['mafia'];
+    if (otherPlayers.length >= 3) roles.push('doctor');
+    if (otherPlayers.length >= 4) roles.push('detective');
+    while (roles.length < otherPlayers.length) {
+      roles.push('villager');
+    }
+    roles.sort(() => Math.random() - 0.5);
+
+    const batch = writeBatch(db);
+    playerIds.forEach((pid) => {
+      const roleRef = doc(db, 'rooms', roomId, 'roles', pid);
+      if (pid === coordinatorId) {
+          batch.set(roleRef, {
+            userId: pid,
+            role: 'coordinator',
+            actionTarget: null,
+            nightResult: null
+          });
+      } else {
+          const expectedRole = roles.pop()!;
+          batch.set(roleRef, {
+            userId: pid,
+            role: expectedRole,
+            actionTarget: null,
+            nightResult: null
+          });
+      }
+      const playerRef = doc(db, 'rooms', roomId, 'players', pid);
+      batch.update(playerRef, {
+        isAlive: true,
+        vote: null,
+        isReady: false
+      });
+    });
+
+    const roomRef = doc(db, 'rooms', roomId);
+    batch.update(roomRef, {
+      status: 'night',
+      dayCount: 1,
+      winner: null,
+      story: ['The game begins. A coordinator has been assigned. It is night time.'],
+      updatedAt: serverTimestamp()
+    });
+
+    await batch.commit();
+  };
+
+  const [selectedTarget, setSelectedTarget] = useState<string | null>(null);
+
+  const handleAction = async () => {
+      if(!user || !selectedTarget) return;
+      if (room?.status === 'night') {
+          await updateDoc(doc(db, 'rooms', roomId, 'roles', user.uid), {
+              actionTarget: selectedTarget
+          });
+      } else if (room?.status === 'day') {
+          await updateDoc(doc(db, 'rooms', roomId, 'players', user.uid), {
+              vote: selectedTarget
+          });
+      }
+      setSelectedTarget(null);
+  };
+
+  const processNight = async () => {
+      if (!user || room?.adminId !== user.uid) return;
+      
+      const rolesSnap = await getDocs(collection(db, 'rooms', roomId, 'roles'));
+      const activeRoles = rolesSnap.docs.map(d => d.data());
+
+      let killedByMafia: string | null = null;
+      let savedByDoctor: string | null = null;
+      
+      const batch = writeBatch(db);
+
+      for (let r of activeRoles) {
+          if (r.role === 'mafia' && r.actionTarget) killedByMafia = r.actionTarget;
+          if (r.role === 'doctor' && r.actionTarget) savedByDoctor = r.actionTarget;
+      }
+      
+      let storyMsg = "The sun rises.";
+      
+      if (killedByMafia && killedByMafia !== savedByDoctor) {
+          const p = players.find(x => x.userId === killedByMafia);
+          storyMsg += ` ${p?.name} was found dead.`;
+          batch.update(doc(db, 'rooms', roomId, 'players', killedByMafia), { isAlive: false });
+      } else if (killedByMafia && killedByMafia === savedByDoctor) {
+          storyMsg += " The town was quiet during the night.";
+      } else {
+          storyMsg += " It was a peaceful night.";
+      }
+
+      for (let r of activeRoles) {
+         if (r.role === 'detective' && r.actionTarget) {
+            const targetRole = activeRoles.find(x => x.userId === r.actionTarget)?.role;
+            const isMafia = targetRole === 'mafia';
+            batch.update(doc(db, 'rooms', roomId, 'roles', r.userId), { 
+                nightResult: isMafia ? 'mafia' : 'not mafia',
+                actionTarget: null 
+            });
+         } else {
+            batch.update(doc(db, 'rooms', roomId, 'roles', r.userId), { 
+                actionTarget: null, 
+                nightResult: null 
+            });
+         }
+      }
+
+      for(let p of players) {
+          batch.update(doc(db, 'rooms', roomId, 'players', p.userId), { vote: null });
+      }
+
+      const newStory = [...(room?.story || []), storyMsg].slice(-20);
+      
+      batch.update(doc(db, 'rooms', roomId), {
+          status: 'day',
+          story: newStory,
+          updatedAt: serverTimestamp()
+      });
+
+      await batch.commit();
+      checkWinCondition();
+  };
+
+  const processDay = async () => {
+    if (!user || room?.adminId !== user.uid) return;
+
+    const votes: Record<string, number> = {};
+    for (let p of players) {
+        if (p.isAlive && p.vote) {
+            votes[p.vote] = (votes[p.vote] || 0) + 1;
+        }
+    }
+    
+    let highestVoteCount = 0;
+    let lynchedId: string | null = null;
+    let tie = false;
+
+    for (const [votedFor, count] of Object.entries(votes)) {
+        if (count > highestVoteCount) {
+            highestVoteCount = count;
+            lynchedId = votedFor;
+            tie = false;
+        } else if (count === highestVoteCount) {
+            tie = true;
+        }
+    }
+
+    const batch = writeBatch(db);
+    let storyMsg = "The town went to sleep.";
+    
+    if (lynchedId && !tie) {
+        const p = players.find(x => x.userId === lynchedId);
+        storyMsg = `The town voted to execute ${p?.name}.`;
+        batch.update(doc(db, 'rooms', roomId, 'players', lynchedId), { isAlive: false });
+    } else {
+        storyMsg = "The town could not decide who to vote out.";
+    }
+
+    for(let p of players) {
+        batch.update(doc(db, 'rooms', roomId, 'players', p.userId), { vote: null });
+    }
+
+    const newStory = [...(room?.story || []), storyMsg].slice(-20);
+    
+    batch.update(doc(db, 'rooms', roomId), {
+        status: 'night',
+        dayCount: (room?.dayCount || 0) + 1,
+        story: newStory,
+        updatedAt: serverTimestamp()
+    });
+
+    await batch.commit();
+    checkWinCondition();
+  };
+
+  const checkWinCondition = async () => {
+    if (!room || !user || room.adminId !== user.uid) return;
+    const rolesSnap = await getDocs(collection(db, 'rooms', roomId, 'roles'));
+    const allRoles = rolesSnap.docs.map(d => d.data());
+    const alivePlayers = players.filter(p => p.isAlive);
+    
+    let aliveMafia = 0;
+    let aliveTown = 0;
+    
+    for (let p of alivePlayers) {
+        const roleStr = allRoles.find(r => r.userId === p.userId)?.role;
+        if (roleStr === 'mafia') aliveMafia++;
+        else if (roleStr && roleStr !== 'coordinator') aliveTown++;
+    }
+
+    let winner = null;
+    if (aliveMafia === 0) winner = 'villagers';
+    else if (aliveMafia >= aliveTown) winner = 'mafia';
+
+    if (winner) {
+        await updateDoc(doc(db, 'rooms', roomId), {
+            status: 'finished',
+            winner,
+            updatedAt: serverTimestamp()
+        });
+    }
+  };
+
+
+  if (loading || !user) {
+    return (
+      <div className="min-h-screen bg-[#080808] flex items-center justify-center text-neutral-100">
+        <Loader2 className="w-8 h-8 animate-spin text-red-600" />
+      </div>
+    );
+  }
+
+  if (error && !room) {
+     return <div className="min-h-screen bg-[#080808] flex font-mono uppercase items-center justify-center text-red-500 p-4 text-center">{error}</div>;
+  }
+
+  const isAdmin = room?.adminId === user.uid;
+  const myPlayer = players.find(p => p.userId === user.uid);
+  const isAlive = myPlayer?.isAlive;
+
+  const showLobby = !room || room.status === 'waiting';
+
+  return (
+    <div className="h-screen bg-[#080808] text-neutral-100 flex flex-col font-sans overflow-hidden select-none">
+        {/* Header */}
+        <div className="h-16 bg-[#1a0505] border-b border-red-900/40 flex items-center justify-between px-4 md:px-8 shrink-0 z-20">
+            <div className="flex items-center gap-6">
+                <span className="text-2xl md:text-3xl font-black tracking-tighter text-red-600 uppercase italic">MAFIA</span>
+                <div className="hidden md:block h-6 w-px bg-red-900/50"></div>
+                <div className="hidden md:flex flex-col">
+                    <span className="text-[10px] uppercase tracking-[0.2em] text-red-500 font-bold leading-none">Session Server</span>
+                    <span className="text-xs font-mono text-neutral-400">{roomId}</span>
+                </div>
+            </div>
+            <div className="flex items-center gap-4 md:gap-16">
+                {room?.status !== 'waiting' && room?.status !== 'finished' && (
+                    <div className="text-center">
+                        <div className="text-[10px] uppercase tracking-[0.3em] text-neutral-500 font-bold mb-1">Game Phase</div>
+                        <div className="text-sm md:text-xl font-black tracking-tight text-white uppercase">
+                           {room.status === 'night' ? `NIGHT ${room.dayCount}` : `DAY ${room.dayCount}`}
+                        </div>
+                    </div>
+                )}
+                {isAdmin && (
+                    <div className="text-center hidden sm:block">
+                        <div className="text-[10px] uppercase tracking-[0.3em] text-neutral-500 font-bold mb-1">Host Status</div>
+                        <div className="text-sm border border-neutral-700 bg-neutral-800 text-neutral-300 px-2 rounded uppercase font-bold tracking-widest mt-1">
+                            ADMIN
+                        </div>
+                    </div>
+                )}
+            </div>
+            <div className="flex items-center gap-4">
+                <div className="text-right hidden sm:block">
+                    <div className="text-[10px] font-bold text-neutral-400 uppercase">{user.displayName}</div>
+                    <div className="text-[9px] text-green-500 font-bold uppercase tracking-widest">{isAlive ? 'Alive' : 'Dead'}</div>
+                </div>
+                <button title="Leave" onClick={() => router.push('/')} className="w-10 h-10 rounded bg-red-600/10 border border-red-900/50 flex items-center justify-center font-black text-red-500 hover:bg-red-600 hover:text-white transition-colors">
+                    {user.displayName?.charAt(0) || '?'}
+                </button>
+            </div>
+        </div>
+
+        {/* Main Content Area */}
+        <div className="flex-1 flex overflow-hidden relative">
+            {showLobby ? (
+                // Lobby UI
+                <div className="flex-1 flex flex-col items-center justify-center p-6 relative z-10 w-full h-full">
+                   <div className="absolute inset-0 opacity-5 pointer-events-none flex items-center justify-center z-0">
+                      <h2 className="text-[18rem] font-black tracking-tighter">LOBBY</h2>
+                   </div>
+                   <div className="w-full max-w-lg bg-[#0c0c0c] border border-neutral-900 p-8 flex flex-col rounded shadow-2xl z-10 relative">
+                       <div className="text-center mb-8">
+                           <div className="text-[10px] font-black text-red-500 uppercase tracking-[0.4em] mb-3">Room Code</div>
+                           <h2 className="text-5xl font-mono text-white tracking-widest mb-2">{roomId}</h2>
+                       </div>
+                       
+                       <h3 className="text-[10px] font-bold text-neutral-500 uppercase tracking-[0.2em] mb-4 flex items-center justify-between">
+                           <span><span className="inline-block w-1.5 h-1.5 rounded-full bg-red-600 mr-2"></span> Players</span>
+                           <span className="px-2 py-0.5 rounded bg-neutral-800 text-[10px] font-mono text-neutral-300">{players.length} / 12</span>
+                       </h3>
+                       <div className="space-y-2 mb-8 max-h-64 overflow-y-auto w-full">
+                           {players.map(p => (
+                               <div key={p.userId} className="flex items-center gap-3 p-3 bg-neutral-900 border border-neutral-800 rounded">
+                                   <div className="relative w-8 h-8 rounded-full overflow-hidden shrink-0 bg-neutral-800">
+                                       {p.avatar ? (
+                                           <Image src={p.avatar} alt={p.name} fill referrerPolicy="no-referrer" className="object-cover" />
+                                       ) : (
+                                           <div className="w-full h-full flex items-center justify-center text-[10px] font-black text-neutral-500">{p.name.charAt(0)}</div>
+                                       )}
+                                   </div>
+                                   <div className={`w-1.5 h-1.5 rounded-full ${p.isReady ? 'bg-green-500' : 'bg-yellow-500'}`}></div>
+                                   <span className="flex-1 font-bold text-sm text-neutral-200 uppercase tracking-tight">{p.name}</span>
+                                   {p.userId === user.uid && <span className="text-[9px] bg-red-600 text-white px-1.5 py-0.5 rounded font-black">YOU</span>}
+                                   {p.isReady && <Check className="w-4 h-4 text-green-500" />}
+                               </div>
+                           ))}
+                       </div>
+
+                       <div className="flex flex-col sm:flex-row gap-4">
+                           <button 
+                               onClick={toggleReady}
+                               className={`flex-1 py-4 font-black uppercase tracking-[0.2em] text-xs rounded transition-transform ${myPlayer?.isReady ? 'bg-neutral-800 text-neutral-400' : 'bg-white text-black hover:scale-[1.02] shadow-xl'}`}
+                           >
+                               {myPlayer?.isReady ? 'WAITING' : 'READY UP'}
+                           </button>
+                           {isAdmin && (
+                               <button 
+                                   onClick={handleStartGame}
+                                   disabled={players.length < 3}
+                                   className="flex-1 py-4 bg-red-600 text-white font-black uppercase tracking-[0.2em] text-xs rounded shadow-lg shadow-red-900/40 hover:scale-[1.02] active:scale-[0.98] transition-transform disabled:opacity-50 disabled:scale-100"
+                               >
+                                   START HIT
+                               </button>
+                           )}
+                       </div>
+                   </div>
+                </div>
+            ) : (
+                // In-Game UI
+                <div className="flex-1 flex flex-row overflow-hidden w-full h-full relative z-10">
+                    {/* Left Sidebar: Players List */}
+                    <div className="w-64 md:w-72 border-r border-neutral-900 bg-[#0c0c0c] flex flex-col hidden sm:flex shrink-0">
+                        <div className="p-5 border-b border-neutral-900 flex justify-between items-center">
+                            <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-neutral-500">Living Residents</span>
+                            <span className="px-2 py-0.5 rounded bg-neutral-800 text-[10px] font-mono text-neutral-300">
+                                {players.filter(p => p.isAlive).length}/{players.length}
+                            </span>
+                        </div>
+                        <div className="flex-1 p-2 space-y-1 overflow-y-auto">
+                            {players.map(p => (
+                                <div key={p.userId} className={`flex items-center gap-3 p-3 rounded group ${!p.isAlive ? 'opacity-30 grayscale' : myPlayer?.userId === p.userId ? 'bg-red-900/10 border border-red-900/30' : 'hover:bg-neutral-800/30 border border-transparent'}`}>
+                                    <div className="relative w-8 h-8 rounded-full overflow-hidden shrink-0 bg-neutral-800 border border-neutral-700">
+                                        {p.avatar ? (
+                                             <Image src={p.avatar} alt={p.name} fill referrerPolicy="no-referrer" className="object-cover" />
+                                        ) : (
+                                            <div className="w-full h-full flex items-center justify-center text-[10px] font-black text-neutral-500">{p.name.charAt(0)}</div>
+                                        )}
+                                    </div>
+                                    <span className={`flex-1 text-sm font-medium ${!p.isAlive ? 'line-through' : myPlayer?.userId === p.userId ? 'font-bold text-neutral-200 uppercase tracking-tight' : 'text-neutral-400'}`}>
+                                        {p.name}
+                                    </span>
+                                    {room.adminId === p.userId && <Crown className="w-3 h-3 text-yellow-500" title="Coordinator" />}
+                                    {myPlayer?.userId === p.userId && <span className="text-[9px] bg-red-600 text-white px-1.5 py-0.5 rounded font-black">YOU</span>}
+                                    {!p.isAlive && <span className="text-[10px] font-black text-red-600">DEAD</span>}
+                                    {p.vote && p.isAlive && room.status === 'day' && <span className="w-2 h-2 rounded-full bg-neutral-500" title="Voted" />}
+                                </div>
+                            ))}
+                        </div>
+                        <div className="p-4 bg-red-950/10 border-t border-red-900/20">
+                            <div className="flex justify-between items-center mb-2">
+                                <span className="text-[10px] font-bold text-red-400 uppercase tracking-widest">Sys Log</span>
+                                <span className="text-[9px] text-neutral-600">Sync</span>
+                            </div>
+                            <div className="text-[11px] text-red-200/50 italic leading-snug">
+                                Only you can see your personal identity. Trust no one.
+                            </div>
+                        </div>
+                    </div>
+
+                        {/* Middle Column: Story / Chat */}
+                    <div className="flex-1 flex flex-col relative z-0 bg-[#0c0c0c]">
+                        {room.status !== 'waiting' && <div className="absolute inset-0 opacity-5 pointer-events-none flex items-center justify-center">
+                            <h2 className="text-[8rem] md:text-[18rem] font-black tracking-tighter uppercase">{room.status === 'night' ? 'NOIR' : 'DAY'}</h2>
+                        </div>}
+
+                        {/* Top Story Section */}
+                        <div className="flex-1 p-6 flex flex-col gap-6 overflow-y-auto z-10 w-full relative">
+                            <div className="max-w-2xl w-full mx-auto space-y-4">
+                                {room?.story.map((st, i) => (
+                                    <div key={i} className="flex gap-4 items-start pb-4 border-b border-neutral-900/50">
+                                        <div className="w-8 h-8 rounded bg-neutral-800 shrink-0 flex items-center justify-center text-[10px] font-black text-white">SYS</div>
+                                        <div className="pt-2">
+                                            <p className="text-xs text-neutral-300 leading-relaxed uppercase tracking-wide">{st}</p>
+                                        </div>
+                                    </div>
+                                ))}
+                                {room.status === 'finished' && (
+                                    <div className="flex gap-4 items-start">
+                                        <div className="w-8 h-8 rounded bg-red-600 shrink-0 flex items-center justify-center text-[10px] font-black text-white">END</div>
+                                        <div className="bg-red-600/10 backdrop-blur-sm p-4 rounded-xl border border-red-600/20">
+                                            <p className="text-xs text-red-100 font-bold uppercase tracking-widest">
+                                                GAME OVER. WINNER: {room.winner === 'mafia' ? 'THE MAFIA' : 'THE TOWN'}
+                                            </p>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Right Sidebar: Interaction & Identity */}
+                    <div className="w-full md:w-80 border-l border-neutral-900 bg-[#0c0c0c] p-6 md:p-8 flex flex-col shrink-0 overflow-y-auto h-full z-20 absolute md:relative right-0 translate-x-full md:translate-x-0 transition-transform">
+                        <div className="flex-1">
+                            {myRole && room.status !== 'finished' && (
+                                <>
+                                    <div className="mb-10 text-center">
+                                        <div className="text-[10px] font-black text-red-500 uppercase tracking-[0.4em] mb-3">Identity</div>
+                                        <h2 className="text-4xl md:text-5xl font-black text-white tracking-tighter uppercase mb-2 leading-none">
+                                            {myRole.role}
+                                        </h2>
+                                        <p className="text-[11px] text-neutral-500 uppercase font-bold tracking-widest">{myRole.role === 'mafia' ? 'Hidden Influence' : myRole.role === 'coordinator' ? 'Game Master' : 'Town Resident'}</p>
+                                    </div>
+
+                                    {myRole.nightResult && (
+                                        <div className="mb-6 p-4 rounded bg-neutral-900 border border-neutral-800 text-xs text-neutral-400 font-mono">
+                                            <span className="text-blue-500">SYS_INFO:</span> Target is {myRole.nightResult}.
+                                        </div>
+                                    )}
+
+                                    <div className="space-y-8">
+                                        {isAlive && myRole.role !== 'coordinator' && (room.status === 'day' || (room.status === 'night' && myRole.role !== 'villager')) ? (
+                                            <>
+                                                <section>
+                                                    <h3 className="text-[10px] font-bold text-neutral-500 uppercase tracking-[0.2em] mb-4">Select Target</h3>
+                                                    <div className="grid grid-cols-1 gap-2">
+                                                        {players.filter(p => p.isAlive && p.userId !== user.uid).map(p => {
+                                                            const isSelected = selectedTarget === p.userId;
+                                                            return (
+                                                                <div 
+                                                                    key={p.userId}
+                                                                    onClick={() => setSelectedTarget(p.userId)}
+                                                                    className={`flex items-center justify-between p-3 rounded cursor-pointer transition-colors ${
+                                                                        isSelected ? 'bg-neutral-900 border-2 border-red-600' : 'bg-neutral-900 border border-neutral-800 hover:border-neutral-700'
+                                                                    }`}
+                                                                >
+                                                                    <span className={`text-xs font-black uppercase ${isSelected ? 'text-white' : 'text-neutral-400'}`}>{p.name}</span>
+                                                                    {isSelected ? (
+                                                                        <div className="w-4 h-4 rounded-full bg-red-600 flex items-center justify-center">
+                                                                            <div className="w-2 h-2 rounded-full bg-white"></div>
+                                                                        </div>
+                                                                    ) : (
+                                                                        <div className="w-4 h-4 rounded-full border-2 border-neutral-700"></div>
+                                                                    )}
+                                                                </div>
+                                                            )
+                                                        })}
+                                                    </div>
+                                                </section>
+
+                                                <section>
+                                                    <div>
+                                                        <h3 className="text-[10px] font-bold text-neutral-500 uppercase tracking-[0.2em] mb-4 flex items-center gap-2">
+                                                            <span className="w-1.5 h-1.5 rounded-full bg-red-600"></span> 
+                                                            {room.status === 'night' ? 'Nightly Action' : 'Day Vote'}
+                                                        </h3>
+                                                        <button 
+                                                            onClick={handleAction}
+                                                            disabled={!selectedTarget || !!myPlayer?.vote || !!myRole?.actionTarget}
+                                                            className="w-full py-5 bg-red-600 text-white font-black uppercase tracking-[0.2em] text-xs rounded shadow-2xl shadow-red-900/40 hover:scale-[1.02] active:scale-[0.98] transition-transform disabled:opacity-50 disabled:scale-100"
+                                                        >
+                                                            {myPlayer?.vote || myRole?.actionTarget ? 'CONFIRMED' : 'CONFIRM SELECTION'}
+                                                        </button>
+                                                    </div>
+                                                </section>
+                                            </>
+                                        ) : (
+                                            <div className="text-center p-6 border border-neutral-900 bg-neutral-950 rounded">
+                                                <EyeOff className="w-8 h-8 text-neutral-700 mx-auto mb-2" />
+                                                <p className="text-[10px] font-bold uppercase tracking-widest text-neutral-500">
+                                                    {!isAlive ? 'Deceased' : myRole.role === 'coordinator' ? 'You are the host. Moderate the game.' : 'Sleep phase. No actions.'}
+                                                </p>
+                                            </div>
+                                        )}
+                                    </div>
+                                </>
+                            )}
+                            
+                            {isAdmin && room.status !== 'finished' && (
+                                <div className="mt-8 pt-8 border-t border-neutral-900">
+                                    <h3 className="text-[10px] font-bold text-neutral-500 uppercase tracking-[0.2em] mb-4">Host Admin</h3>
+                                    <button 
+                                        onClick={room.status === 'night' ? processNight : processDay}
+                                        className="w-full py-3 bg-neutral-800 text-neutral-200 font-bold uppercase tracking-[0.2em] text-[10px] rounded hover:bg-neutral-700 transition-colors"
+                                    >
+                                        FORCE {room.status === 'night' ? 'TOWN AWAKE' : 'TOWN SLEEP'}
+                                    </button>
+                                </div>
+                            )}
+
+                        </div>
+                        <div className="pt-6 border-t border-neutral-900 flex flex-col gap-2 mt-auto">
+                            <div className="text-[10px] text-neutral-600 uppercase font-bold tracking-widest text-center">Mafia: The Game v4.0</div>
+                            <div className="flex justify-center gap-3">
+                                <div className="w-1 h-1 rounded-full bg-neutral-700"></div>
+                                <div className="w-1 h-1 rounded-full bg-neutral-700"></div>
+                                <div className="w-1 h-1 rounded-full bg-neutral-700"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    </div>
+  );
+}

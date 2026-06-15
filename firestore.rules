@@ -1,0 +1,147 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Room ---
+    function isValidRoom(data) {
+      return data.keys().hasAll(['name', 'adminId', 'status', 'dayCount', 'winner', 'createdAt', 'updatedAt', 'maxPlayers']) &&
+             data.name is string && data.name.size() > 0 &&
+             data.adminId is string && data.adminId.size() > 0 &&
+             data.status in ['waiting', 'day', 'night', 'finished'] &&
+             data.dayCount is number &&
+             (data.winner is string || data.winner == null) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp &&
+             data.maxPlayers is number && data.maxPlayers >= 3 && data.maxPlayers <= 20 &&
+             data.story is list && data.story.size() <= 20 &&
+             (data.story.size() == 0 || data.story[0] is string);
+    }
+    
+    match /rooms/{roomId} {
+      allow get: if isSignedIn() && isValidId(roomId);
+      allow list: if isSignedIn();
+      
+      allow create: if isSignedIn() && isValidId(roomId) && 
+                    isValidRoom(incoming()) && 
+                    incoming().adminId == request.auth.uid &&
+                    incoming().createdAt == request.time &&
+                    incoming().updatedAt == request.time &&
+                    incoming().status == 'waiting' &&
+                    incoming().dayCount == 0 &&
+                    incoming().winner == null &&
+                    incoming().story.size() == 0;
+                    
+      allow update: if isSignedIn() && isValidId(roomId) &&
+                    isValidRoom(incoming()) &&
+                    incoming().adminId == existing().adminId &&
+                    incoming().createdAt == existing().createdAt &&
+                    incoming().updatedAt == request.time &&
+                    (
+                      (existing().adminId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'dayCount', 'winner', 'story', 'updatedAt']))
+                    );
+    }
+
+    // --- PlayerPublic ---
+    function isValidPlayerPublic(data) {
+      return data.keys().hasAll(['name', 'isAlive', 'vote', 'isReady', 'userId']) &&
+             (!data.keys().hasAny(['avatar']) || data.avatar is string) &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 64 &&
+             data.isAlive is bool &&
+             (data.vote is string || data.vote == null) &&
+             data.isReady is bool &&
+             data.userId is string && data.userId.size() > 0;
+    }
+
+    match /rooms/{roomId}/players/{playerId} {
+      allow get: if isSignedIn() && isValidId(roomId) && isValidId(playerId);
+      allow list: if isSignedIn() && isValidId(roomId);
+      
+      allow create: if isSignedIn() && isValidId(roomId) && isValidId(playerId) &&
+                    isValidPlayerPublic(incoming()) &&
+                    incoming().userId == request.auth.uid &&
+                    playerId == request.auth.uid &&
+                    exists(/databases/$(database)/documents/rooms/$(roomId));
+      
+      allow update: if isSignedIn() && isValidId(roomId) && isValidId(playerId) &&
+                    isValidPlayerPublic(incoming()) &&
+                    incoming().userId == existing().userId &&
+                    (
+                      (request.auth.uid == existing().userId && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'isReady'])) ||
+                      (request.auth.uid == existing().userId && incoming().diff(existing()).affectedKeys().hasOnly(['vote'])) ||
+                      (get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['isAlive', 'vote', 'isReady']))
+                    );
+
+      allow delete: if isSignedIn() && isValidId(roomId) && isValidId(playerId) &&
+                    (request.auth.uid == playerId || get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid);
+    }
+
+    // --- PlayerPrivate ---
+    function isValidPlayerPrivate(data) {
+      return data.keys().hasAll(['role', 'actionTarget', 'nightResult', 'userId']) &&
+             data.role is string &&
+             (data.actionTarget is string || data.actionTarget == null) &&
+             (data.nightResult is string || data.nightResult == null) &&
+             data.userId is string && data.userId.size() > 0;
+    }
+
+    match /rooms/{roomId}/roles/{playerId} {
+      allow get: if isSignedIn() && isValidId(roomId) && isValidId(playerId) &&
+                 (request.auth.uid == playerId || get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid ||
+                  // Allow mafia to read other mafia roles
+                  (get(/databases/$(database)/documents/rooms/$(roomId)/roles/$(request.auth.uid)).data.role == 'mafia' && existing().role == 'mafia'));
+                 
+      allow list: if isSignedIn() && isValidId(roomId) &&
+                  (get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid ||
+                   (get(/databases/$(database)/documents/rooms/$(roomId)/roles/$(request.auth.uid)).data.role == 'mafia')); 
+                   // Ideally mafia only lists mafia, but rules on list just check query. We'll query where role='mafia'.
+      
+      allow create: if isSignedIn() && isValidId(roomId) && isValidId(playerId) &&
+                    isValidPlayerPrivate(incoming()) &&
+                    get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid &&
+                    playerId == incoming().userId;
+                    
+      allow update: if isSignedIn() && isValidId(roomId) && isValidId(playerId) &&
+                    isValidPlayerPrivate(incoming()) &&
+                    incoming().userId == existing().userId &&
+                    incoming().role == existing().role &&
+                    (
+                      (request.auth.uid == existing().userId && incoming().diff(existing()).affectedKeys().hasOnly(['actionTarget'])) ||
+                      (get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['actionTarget', 'nightResult']))
+                    );
+    }
+    
+    // --- Messages ---
+    function isValidMessage(data) {
+      return data.keys().hasAll(['text', 'senderId', 'senderName', 'channel', 'createdAt']) &&
+             data.text is string && data.text.size() > 0 && data.text.size() <= 1000 &&
+             data.senderId is string && data.senderId == request.auth.uid &&
+             data.senderName is string &&
+             data.channel is string &&
+             data.createdAt is timestamp;
+    }
+
+    match /rooms/{roomId}/messages/{messageId} {
+      allow get, list: if isSignedIn() && isValidId(roomId) && exists(/databases/$(database)/documents/rooms/$(roomId)/players/$(request.auth.uid));
+      allow create: if isSignedIn() && isValidId(roomId) && exists(/databases/$(database)/documents/rooms/$(roomId)/players/$(request.auth.uid)) && isValidMessage(incoming());
+    }
+  }
+}

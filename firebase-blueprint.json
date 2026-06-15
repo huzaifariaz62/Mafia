@@ -1,0 +1,77 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Room",
+      "description": "A game room session.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "adminId": { "type": "string" },
+        "status": { "type": "string", "enum": ["waiting", "day", "night", "finished"] },
+        "dayCount": { "type": "number" },
+        "winner": { "type": "string" },
+        "story": { "type": "array", "description": "Latest events", "items": { "type": "string" } },
+        "maxPlayers": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["adminId", "status", "name"]
+    },
+    "PlayerPublic": {
+      "title": "Player Public Info",
+      "description": "Public state of a player visible to everyone.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "isAlive": { "type": "boolean" },
+        "vote": { "type": "string" },
+        "isReady": { "type": "boolean" },
+        "userId": { "type": "string" }
+      },
+      "required": ["name", "isAlive", "userId"]
+    },
+    "PlayerPrivate": {
+      "title": "Player Private Info",
+      "description": "Private state of a player, only visible to themselves and admin.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string" },
+        "actionTarget": { "type": "string" },
+        "nightResult": { "type": "string" },
+        "userId": { "type": "string" }
+      },
+      "required": ["role", "userId"]
+    },
+    "Message": {
+      "title": "Chat Message",
+      "description": "A chat message in a room.",
+      "type": "object",
+      "properties": {
+        "text": { "type": "string" },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "channel": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["text", "senderId", "senderName", "channel", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "The main room document"
+    },
+    "/rooms/{roomId}/players/{playerId}": {
+      "schema": { "$ref": "#/entities/PlayerPublic" },
+      "description": "Public player data"
+    },
+    "/rooms/{roomId}/roles/{playerId}": {
+      "schema": { "$ref": "#/entities/PlayerPrivate" },
+      "description": "Private player role and actions"
+    },
+    "/rooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Chat messages"
+    }
+  }
+}
