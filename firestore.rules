@@ -85,13 +85,13 @@ service cloud.firestore {
                     isValidPlayerPublic(incoming()) &&
                     incoming().userId == existing().userId &&
                     (
-                      (request.auth.uid == existing().userId && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'isReady'])) ||
+                      (request.auth.uid == existing().userId && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'isReady', 'avatar'])) ||
                       (request.auth.uid == existing().userId && incoming().diff(existing()).affectedKeys().hasOnly(['vote'])) ||
-                      (get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['isAlive', 'vote', 'isReady']))
+                      (exists(/databases/$(database)/documents/rooms/$(roomId)) && get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['isAlive', 'vote', 'isReady']))
                     );
 
       allow delete: if isSignedIn() && isValidId(roomId) && isValidId(playerId) &&
-                    (request.auth.uid == playerId || get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid);
+                    (request.auth.uid == playerId || (exists(/databases/$(database)/documents/rooms/$(roomId)) && get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid));
     }
 
     // --- PlayerPrivate ---
@@ -105,17 +105,17 @@ service cloud.firestore {
 
     match /rooms/{roomId}/roles/{playerId} {
       allow get: if isSignedIn() && isValidId(roomId) && isValidId(playerId) &&
-                 (request.auth.uid == playerId || get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid ||
-                  // Allow mafia to read other mafia roles
-                  (get(/databases/$(database)/documents/rooms/$(roomId)/roles/$(request.auth.uid)).data.role == 'mafia' && existing().role == 'mafia'));
+                 (request.auth.uid == playerId || 
+                  (exists(/databases/$(database)/documents/rooms/$(roomId)) && get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid) ||
+                  (exists(/databases/$(database)/documents/rooms/$(roomId)/roles/$(request.auth.uid)) && get(/databases/$(database)/documents/rooms/$(roomId)/roles/$(request.auth.uid)).data.role == 'mafia' && resource != null && resource.data.role == 'mafia'));
                  
       allow list: if isSignedIn() && isValidId(roomId) &&
-                  (get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid ||
-                   (get(/databases/$(database)/documents/rooms/$(roomId)/roles/$(request.auth.uid)).data.role == 'mafia')); 
-                   // Ideally mafia only lists mafia, but rules on list just check query. We'll query where role='mafia'.
+                  ((exists(/databases/$(database)/documents/rooms/$(roomId)) && get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid) ||
+                   (exists(/databases/$(database)/documents/rooms/$(roomId)/roles/$(request.auth.uid)) && get(/databases/$(database)/documents/rooms/$(roomId)/roles/$(request.auth.uid)).data.role == 'mafia')); 
       
       allow create: if isSignedIn() && isValidId(roomId) && isValidId(playerId) &&
                     isValidPlayerPrivate(incoming()) &&
+                    exists(/databases/$(database)/documents/rooms/$(roomId)) &&
                     get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid &&
                     playerId == incoming().userId;
                     
@@ -125,7 +125,7 @@ service cloud.firestore {
                     incoming().role == existing().role &&
                     (
                       (request.auth.uid == existing().userId && incoming().diff(existing()).affectedKeys().hasOnly(['actionTarget'])) ||
-                      (get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['actionTarget', 'nightResult']))
+                      (exists(/databases/$(database)/documents/rooms/$(roomId)) && get(/databases/$(database)/documents/rooms/$(roomId)).data.adminId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['actionTarget', 'nightResult']))
                     );
     }
     
