@@ -220,6 +220,8 @@ export default function RoomPage() {
       
       let topMafiaVotes = 0;
       let mafiaKillCandidates: string[] = [];
+      const activeMafiaCount = activeRoles.filter(r => r.role === 'mafia').length;
+
       for (const [target, count] of Object.entries(mafiaVotes)) {
           if (count > topMafiaVotes) {
               topMafiaVotes = count;
@@ -229,8 +231,8 @@ export default function RoomPage() {
           }
       }
       
-      if (mafiaKillCandidates.length > 0) {
-          killedByMafia = mafiaKillCandidates[Math.floor(Math.random() * mafiaKillCandidates.length)];
+      if (topMafiaVotes === activeMafiaCount && activeMafiaCount > 0) {
+          killedByMafia = mafiaKillCandidates[0];
       }
 
       let storyMsg = "☀️ Dawn breaks.";
@@ -262,7 +264,7 @@ export default function RoomPage() {
       }
 
       for(let p of players) {
-          batch.update(doc(db, 'rooms', roomId, 'players', p.userId), { vote: null });
+          batch.update(doc(db, 'rooms', roomId, 'players', p.userId), { vote: null, isReady: false });
       }
 
       const newStory = [...(room?.story || []), storyMsg].slice(-20);
@@ -313,7 +315,7 @@ export default function RoomPage() {
     }
 
     for(let p of players) {
-        batch.update(doc(db, 'rooms', roomId, 'players', p.userId), { vote: null });
+        batch.update(doc(db, 'rooms', roomId, 'players', p.userId), { vote: null, isReady: false });
     }
 
     const newStory = [...(room?.story || []), storyMsg].slice(-20);
@@ -377,7 +379,7 @@ export default function RoomPage() {
   const showLobby = !room || room.status === 'waiting';
 
   return (
-    <div className="h-screen bg-[#080808] text-neutral-100 flex flex-col font-sans overflow-hidden select-none">
+    <div className="h-[100dvh] bg-[#080808] text-neutral-100 flex flex-col font-sans overflow-hidden select-none">
         {/* Header */}
         <div className="h-16 bg-[#1a0505] border-b border-red-900/40 flex items-center justify-between px-4 md:px-8 shrink-0 z-20">
             <div className="flex items-center gap-6">
@@ -474,9 +476,9 @@ export default function RoomPage() {
                 </div>
             ) : (
                 // In-Game UI
-                <div className="flex-1 flex flex-row overflow-hidden w-full h-full relative z-10">
+                <div className="flex-1 flex flex-col md:flex-row overflow-y-auto md:overflow-hidden w-full h-full relative z-10">
                     {/* Left Sidebar: Players List */}
-                    <div className="w-64 md:w-72 border-r border-neutral-900 bg-[#0c0c0c] flex flex-col hidden sm:flex shrink-0">
+                    <div className="w-full md:w-72 border-b md:border-b-0 md:border-r border-neutral-900 bg-[#0c0c0c] flex flex-col shrink-0 order-2 md:order-1 min-h-[300px] md:min-h-0">
                         <div className="p-5 border-b border-neutral-900 flex justify-between items-center">
                             <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-neutral-500">Living Residents</span>
                             <span className="px-2 py-0.5 rounded bg-neutral-800 text-[10px] font-mono text-neutral-300">
@@ -515,7 +517,7 @@ export default function RoomPage() {
                     </div>
 
                         {/* Middle Column: Story / Chat */}
-                    <div className="flex-1 flex flex-col relative z-0 bg-[#0c0c0c]">
+                    <div className="flex-1 flex flex-col relative z-0 bg-[#0c0c0c] order-3 md:order-2 min-h-[500px] md:min-h-0">
                         {room.status !== 'waiting' && <div className="absolute inset-0 opacity-5 pointer-events-none flex items-center justify-center">
                             <h2 className="text-[8rem] md:text-[18rem] font-black tracking-tighter uppercase">{room.status === 'night' ? 'NOIR' : 'DAY'}</h2>
                         </div>}
@@ -632,6 +634,36 @@ export default function RoomPage() {
                                                             );
                                                         })}
                                                     </div>
+
+                                                    {(() => {
+                                                        const activeMafiaGroup = mafiaRoles.filter(m => players.find(p => p.userId === m.userId && p.isAlive));
+                                                        const firstTarget = activeMafiaGroup[0]?.actionTarget;
+                                                        const isUnanimous = firstTarget && activeMafiaGroup.every(m => m.actionTarget === firstTarget);
+                                                        const victimName = firstTarget ? players.find(p => p.userId === firstTarget)?.name : null;
+                                                        const isReady = myPlayer?.isReady;
+                                                        const allMafiaReady = activeMafiaGroup.length > 0 && activeMafiaGroup.every(m => players.find(p => p.userId === m.userId)?.isReady);
+
+                                                        return (
+                                                            <div className="mt-6 border-t border-red-900/30 pt-6">
+                                                                <button
+                                                                    disabled={!isUnanimous || isReady}
+                                                                    onClick={async () => {
+                                                                        if (!user) return;
+                                                                        await updateDoc(doc(db, 'rooms', roomId, 'players', user.uid), { isReady: true });
+                                                                    }}
+                                                                    className={`w-full py-4 text-xs font-black uppercase tracking-widest rounded transition-colors ${
+                                                                        allMafiaReady ? 'bg-red-950 text-red-500 border border-red-900/50' :
+                                                                        isUnanimous && !isReady ? 'bg-red-600 hover:bg-red-500 text-white shadow-[0_0_20px_rgba(220,38,38,0.4)]' : 
+                                                                        isReady ? 'bg-red-900/50 text-red-300' : 'bg-neutral-900 border border-neutral-800 text-neutral-600 cursor-not-allowed'
+                                                                    }`}
+                                                                >
+                                                                    {allMafiaReady ? `Target Eliminated: ${victimName}` :
+                                                                     isReady ? 'Waiting for Partners to Confirm...' : 
+                                                                     isUnanimous ? `Confirm Eliminate ${victimName}` : 'Select Unanimous Target To Eliminate'}
+                                                                </button>
+                                                            </div>
+                                                        );
+                                                    })()}
                                                 </div>
                                             )}
                                         </div>
@@ -674,7 +706,7 @@ export default function RoomPage() {
                     </div>
 
                     {/* Right Sidebar: Interaction & Identity */}
-                    <div className="w-full md:w-80 border-l border-neutral-900 bg-[#0c0c0c] p-6 md:p-8 flex flex-col shrink-0 overflow-y-auto h-full z-20 absolute md:relative right-0 translate-x-full md:translate-x-0 transition-transform">
+                    <div className="w-full md:w-80 md:border-l border-neutral-900 bg-[#0c0c0c] p-6 md:p-8 flex flex-col shrink-0 md:overflow-y-auto h-full z-20 order-1 md:order-3 min-h-[400px] md:min-h-0">
                         <div className="flex-1">
                             {myRole && room.status !== 'finished' && (
                                 <>
@@ -696,25 +728,38 @@ export default function RoomPage() {
                                         {isAlive && myRole.role !== 'coordinator' && (room.status === 'day' || (room.status === 'night' && myRole.role !== 'villager' && myRole.role !== 'mafia')) ? (
                                             <>
                                                 <section>
-                                                    <h3 className="text-[10px] font-bold text-neutral-500 uppercase tracking-[0.2em] mb-4">Select Target</h3>
+                                                    <h3 className="text-[10px] font-bold text-neutral-500 uppercase tracking-[0.2em] mb-4 flex justify-between">
+                                                        <span>Select Target</span>
+                                                        {room.status === 'day' && <span>Votes (Hidden)</span>}
+                                                    </h3>
                                                     <div className="grid grid-cols-1 gap-2">
                                                         {players.filter(p => p.isAlive && p.userId !== user.uid).map(p => {
-                                                            const isSelected = selectedTarget === p.userId;
+                                                            const alreadyActed = room.status === 'day' ? !!myPlayer?.vote : !!myRole?.actionTarget;
+                                                            const targetId = room.status === 'day' ? myPlayer?.vote : myRole?.actionTarget;
+                                                            const isSelected = alreadyActed ? targetId === p.userId : selectedTarget === p.userId;
+                                                            
                                                             return (
                                                                 <div 
                                                                     key={p.userId}
-                                                                    onClick={() => setSelectedTarget(p.userId)}
-                                                                    className={`flex items-center justify-between p-3 rounded cursor-pointer transition-colors ${
+                                                                    onClick={() => !alreadyActed && setSelectedTarget(p.userId)}
+                                                                    className={`flex items-center justify-between p-3 rounded transition-colors ${
                                                                         isSelected ? 'bg-neutral-900 border-2 border-red-600' : 'bg-neutral-900 border border-neutral-800 hover:border-neutral-700'
-                                                                    }`}
+                                                                    } ${alreadyActed ? 'opacity-80 cursor-default' : 'cursor-pointer'}`}
                                                                 >
-                                                                    <span className={`text-xs font-black uppercase ${isSelected ? 'text-white' : 'text-neutral-400'}`}>{p.name}</span>
+                                                                    <span className={`text-xs font-black uppercase flex-1 truncate mr-2 ${isSelected ? 'text-white' : 'text-neutral-400'}`}>{p.name}</span>
+                                                                    
+                                                                    {room.status === 'day' && alreadyActed && isSelected && (
+                                                                        <span className="mr-3 bg-neutral-800 text-neutral-300 px-2 py-0.5 rounded text-[10px] font-mono shrink-0">
+                                                                            VOTED
+                                                                        </span>
+                                                                    )}
+
                                                                     {isSelected ? (
-                                                                        <div className="w-4 h-4 rounded-full bg-red-600 flex items-center justify-center">
+                                                                        <div className="w-4 h-4 rounded-full bg-red-600 flex items-center justify-center shrink-0">
                                                                             <div className="w-2 h-2 rounded-full bg-white"></div>
                                                                         </div>
                                                                     ) : (
-                                                                        <div className="w-4 h-4 rounded-full border-2 border-neutral-700"></div>
+                                                                        <div className="w-4 h-4 rounded-full border-2 border-neutral-700 shrink-0"></div>
                                                                     )}
                                                                 </div>
                                                             )

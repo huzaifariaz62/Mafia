@@ -80,7 +80,7 @@ export default function Home() {
   }
 
   return (
-    <main className="min-h-screen bg-[#080808] text-neutral-100 flex flex-col font-sans overflow-hidden select-none">
+    <main className="min-h-[100dvh] bg-[#080808] text-neutral-100 flex flex-col font-sans overflow-hidden select-none">
       <div className="h-16 bg-[#1a0505] border-b border-red-900/40 flex items-center justify-between px-8 z-20 shrink-0">
         <div className="flex items-center gap-6">
           <span className="text-3xl font-black tracking-tighter text-red-600 uppercase italic">MAFIA</span>
