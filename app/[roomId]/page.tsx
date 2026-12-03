@@ -41,6 +41,7 @@ export default function RoomPage() {
   const [activeChannel, setActiveChannel] = useState<'general' | 'mafia'>('general');
   const [chatInput, setChatInput] = useState('');
   const [mafiaRoles, setMafiaRoles] = useState<any[]>([]);
+  const previousMafiaTargets = useRef<Record<string, string | null>>({});
   const [showNightOverlay, setShowNightOverlay] = useState(false);
   const [mafiaAuthenticated, setMafiaAuthenticated] = useState(false);
   const router = useRouter();
@@ -92,11 +93,47 @@ export default function RoomPage() {
       if (myRole?.role === 'mafia' || room?.adminId === user?.uid) {
           const q = query(collection(db, 'rooms', roomId, 'roles'), where('role', '==', 'mafia'));
           const unsub = onSnapshot(q, (snap) => {
-              setMafiaRoles(snap.docs.map(d => d.data()));
+              const newRoles = snap.docs.map(d => d.data());
+              
+              if (myRole?.role === 'mafia' && room?.status === 'night') {
+                  let shouldPlaySound = false;
+                  newRoles.forEach(r => {
+                      const prevTarget = previousMafiaTargets.current[r.userId];
+                      if (r.actionTarget && r.actionTarget !== prevTarget) {
+                          shouldPlaySound = true;
+                      }
+                      previousMafiaTargets.current[r.userId] = r.actionTarget;
+                  });
+                  
+                  if (shouldPlaySound) {
+                      try {
+                          const AudioContext = window.AudioContext || (window as any).webkitAudioContext;
+                          if (AudioContext) {
+                              const ctx = new AudioContext();
+                              const osc = ctx.createOscillator();
+                              const gain = ctx.createGain();
+                              osc.connect(gain);
+                              gain.connect(ctx.destination);
+                              osc.type = 'sine';
+                              osc.frequency.setValueAtTime(600, ctx.currentTime);
+                              osc.frequency.exponentialRampToValueAtTime(1200, ctx.currentTime + 0.1);
+                              gain.gain.setValueAtTime(0, ctx.currentTime);
+                              gain.gain.linearRampToValueAtTime(0.05, ctx.currentTime + 0.05); // low volume
+                              gain.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.15);
+                              osc.start(ctx.currentTime);
+                              osc.stop(ctx.currentTime + 0.15);
+                          }
+                      } catch(e) {
+                          // ignore
+                      }
+                  }
+              }
+
+              setMafiaRoles(newRoles);
           }, (err) => console.error("mafia roles unsub error:", err));
           return unsub;
       }
-  }, [myRole?.role, roomId, user, room?.adminId]);
+  }, [myRole?.role, roomId, user, room?.adminId, room?.status]);
 
   useEffect(() => {
     if (room?.status === 'night') {
